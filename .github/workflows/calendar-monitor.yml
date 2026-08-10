@@ -27,39 +27,24 @@ jobs:
           OAUTH_CLIENT: ${{ secrets.GOOGLE_OAUTH_CLIENT }}
           TOKEN_WHY: ${{ secrets.GOOGLE_TOKEN_WHY }}
         run: |
-          # life_cli reads config/ relative to the installed package; place them there.
           PKG=$(python -c "import life_cli, os; print(os.path.dirname(os.path.dirname(life_cli.__file__)))")
           mkdir -p "$PKG/config"
           echo "$OAUTH_CLIENT" | base64 -d > "$PKG/config/google-oauth-client.json"
-          echo "$TOKEN_WHY"    | base64 -d > "$PKG/config/token-why.json"
+          echo "$TOKEN_WHY" | base64 -d > "$PKG/config/token-why.json"
           echo "GOOGLE_ACCOUNT=why" >> "$GITHUB_ENV"
           echo "OAUTHLIB_RELAX_TOKEN_SCOPE=1" >> "$GITHUB_ENV"
 
       - name: Snapshot calendar + diff
         run: |
           mkdir -p data
-          python -m life_cli.gtool -A why cal monitor data/cal-why.json > changes.json 2>&1 || \
-            python -m life_cli.gtool -A why cal events > data/cal-why.json  # first run: seed
-          echo "--- changes ---"; cat changes.json 2>/dev/null || echo "(seeded)"
-
-      - name: Notify on change (Telegram)
-        if: hashFiles('changes.json') != ''
-        env:
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          if [ -n "$TG_TOKEN" ]; then
-            N=$(python -c "import json,sys;\
-d=json.load(open('changes.json')) if __import__('os').path.exists('changes.json') else {};\
-print(len(d.get('added',[]))+len(d.get('removed',[]))+len(d.get('changed',[])))" 2>/dev/null || echo 0)
-            [ "$N" -gt 0 ] && curl -s "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-              --data-urlencode "chat_id=${TG_CHAT}" \
-              --data-urlencode "text=Calendar changed: $N event(s)." || true
-          fi
+          python -m life_cli.gtool -A why cal monitor data/cal-why.json > changes.json 2>&1 || true
+          echo "--- result ---"
+          cat changes.json || true
 
       - name: Persist snapshot (git-as-DB)
         run: |
-          git config user.name github-actions[bot]
-          git config user.email github-actions[bot]@users.noreply.github.com
-          git add data/ && git commit -m "cal snapshot $(date -u +%FT%TZ)" || echo "no change"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/ changes.json || true
+          git commit -m "cal snapshot" || echo "no change"
           git push || echo "push skipped"
