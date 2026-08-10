@@ -1,0 +1,64 @@
+name: calendar-monitor
+# Hourly calendar-change detection on FREE public-repo minutes.
+# No browser: restores the OAuth refresh token from a GitHub Secret.
+
+on:
+  schedule:
+    - cron: "17 * * * *"      # hourly, off-peak minute
+  workflow_dispatch:
+
+permissions:
+  contents: write             # to commit the snapshot back (git-as-DB)
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest    # public repo => free
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gsuite-agent (private) via deploy token
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          pip install "git+https://x-access-token:${GH_PAT}@github.com/chirag127/gsuite-agent.git"
+
+      - name: Restore OAuth secrets to config/
+        env:
+          OAUTH_CLIENT: ${{ secrets.GOOGLE_OAUTH_CLIENT }}
+          TOKEN_WHY: ${{ secrets.GOOGLE_TOKEN_WHY }}
+        run: |
+          mkdir -p config
+          echo "$OAUTH_CLIENT" | base64 -d > config/google-oauth-client.json
+          echo "$TOKEN_WHY"    | base64 -d > config/token-why.json
+
+      - name: Detect calendar changes
+        env:
+          GOOGLE_ACCOUNT: why
+        run: |
+          python -m gsuite_agent.gtool -A why cal monitor --snapshot data/cal-why.json > changes.json
+          cat changes.json
+
+      - name: Notify on change (Telegram)
+        if: ${{ hashFiles('changes.json') != '' }}
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          CHANGED=$(python -c "import json;d=json.load(open('changes.json'));print(len(d.get('added',[]))+len(d.get('removed',[]))+len(d.get('changed',[])))")
+          if [ "$CHANGED" -gt 0 ]; then
+            curl -s "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT}" \
+              --data-urlencode "text=Calendar changed: $CHANGED event(s). $(cat changes.json | head -c 300)"
+          fi
+
+      - name: Persist snapshot (git-as-DB)
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email github-actions[bot]@users.noreply.github.com
+          git add data/cal-why.json
+          git commit -m "cal snapshot $(date -u +%FT%TZ)" || echo "no change"
+          git push || echo "push skipped"
