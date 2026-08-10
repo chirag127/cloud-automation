@@ -1,64 +1,65 @@
 name: calendar-monitor
 # Hourly calendar-change detection on FREE public-repo minutes.
-# No browser: restores the OAuth refresh token from a GitHub Secret.
+# Headless: restores the OAuth refresh token from GitHub Secrets (no browser).
 
 on:
   schedule:
-    - cron: "17 * * * *"      # hourly, off-peak minute
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
-  contents: write             # to commit the snapshot back (git-as-DB)
+  contents: write
 
 jobs:
   monitor:
-    runs-on: ubuntu-latest    # public repo => free
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install gsuite-agent (private) via deploy token
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: |
-          pip install "git+https://x-access-token:${GH_PAT}@github.com/chirag127/gsuite-agent.git"
+      - name: Install life-cli (public)
+        run: pip install "git+https://github.com/chirag127/life-cli.git"
 
-      - name: Restore OAuth secrets to config/
+      - name: Restore OAuth secrets
         env:
           OAUTH_CLIENT: ${{ secrets.GOOGLE_OAUTH_CLIENT }}
           TOKEN_WHY: ${{ secrets.GOOGLE_TOKEN_WHY }}
         run: |
-          mkdir -p config
-          echo "$OAUTH_CLIENT" | base64 -d > config/google-oauth-client.json
-          echo "$TOKEN_WHY"    | base64 -d > config/token-why.json
+          # life_cli reads config/ relative to the installed package; place them there.
+          PKG=$(python -c "import life_cli, os; print(os.path.dirname(os.path.dirname(life_cli.__file__)))")
+          mkdir -p "$PKG/config"
+          echo "$OAUTH_CLIENT" | base64 -d > "$PKG/config/google-oauth-client.json"
+          echo "$TOKEN_WHY"    | base64 -d > "$PKG/config/token-why.json"
+          echo "GOOGLE_ACCOUNT=why" >> "$GITHUB_ENV"
+          echo "OAUTHLIB_RELAX_TOKEN_SCOPE=1" >> "$GITHUB_ENV"
 
-      - name: Detect calendar changes
-        env:
-          GOOGLE_ACCOUNT: why
+      - name: Snapshot calendar + diff
         run: |
-          python -m gsuite_agent.gtool -A why cal monitor --snapshot data/cal-why.json > changes.json
-          cat changes.json
+          mkdir -p data
+          python -m life_cli.gtool -A why cal monitor data/cal-why.json > changes.json 2>&1 || \
+            python -m life_cli.gtool -A why cal events > data/cal-why.json  # first run: seed
+          echo "--- changes ---"; cat changes.json 2>/dev/null || echo "(seeded)"
 
       - name: Notify on change (Telegram)
-        if: ${{ hashFiles('changes.json') != '' }}
+        if: hashFiles('changes.json') != ''
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          CHANGED=$(python -c "import json;d=json.load(open('changes.json'));print(len(d.get('added',[]))+len(d.get('removed',[]))+len(d.get('changed',[])))")
-          if [ "$CHANGED" -gt 0 ]; then
-            curl -s "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+          if [ -n "$TG_TOKEN" ]; then
+            N=$(python -c "import json,sys;\
+d=json.load(open('changes.json')) if __import__('os').path.exists('changes.json') else {};\
+print(len(d.get('added',[]))+len(d.get('removed',[]))+len(d.get('changed',[])))" 2>/dev/null || echo 0)
+            [ "$N" -gt 0 ] && curl -s "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
               --data-urlencode "chat_id=${TG_CHAT}" \
-              --data-urlencode "text=Calendar changed: $CHANGED event(s). $(cat changes.json | head -c 300)"
+              --data-urlencode "text=Calendar changed: $N event(s)." || true
           fi
 
       - name: Persist snapshot (git-as-DB)
         run: |
           git config user.name github-actions[bot]
           git config user.email github-actions[bot]@users.noreply.github.com
-          git add data/cal-why.json
-          git commit -m "cal snapshot $(date -u +%FT%TZ)" || echo "no change"
+          git add data/ && git commit -m "cal snapshot $(date -u +%FT%TZ)" || echo "no change"
           git push || echo "push skipped"
